@@ -1,0 +1,233 @@
+#!/bin/bash
+
+# ------------------------------------------------------------
+# GRE Policy Routing & Traffic Split Script
+# ------------------------------------------------------------
+# This script implements policy-based routing using GRE tunnels.
+# It routes traffic from a VPN interface through different GRE
+# tunnels based on destination IP ranges (e.g., country-based).
+#
+# Features:
+# - Creates GRE tunnels for selective traffic routing
+# - Uses ipset to match destination IP ranges (e.g., RU networks)
+# - Applies fwmark-based policy routing (ip rule + routing tables)
+# - Supports multiple GRE paths (RU / ALL traffic split)
+# - Uses iptables mangle table for packet marking
+# - Applies NAT (MASQUERADE) on GRE interfaces
+#
+# Traffic Flow:
+# VPN (awg0) → iptables mangle → fwmark → ip rule → routing table → GRE
+#
+# Modes:
+# - RU traffic  → GRE_RU_IF  (based on ipset match)
+# - ALL traffic → GRE_ALL_IF (if ALL_REMOTE_IP is set, otherwise via Server B)
+#
+# Usage:
+#   -up   : Initialize GRE tunnels, routing, iptables, ipset
+#   -dw   : Remove GRE tunnels and routing rules
+#   -st   : Show GRE, routing rules and tables (status)
+#   -fr   : Show filter table (iptables)
+#   -n    : Show NAT table
+#   -m    : Show mangle table
+#
+# Requirements:
+# - Linux with iproute2, iptables, ipset
+# - curl, jq
+# - Root privileges
+#
+# Notes:
+# - RU IP ranges are fetched dynamically from RIPE
+# - Policy routing uses fwmark (0x1 = RU, 0x2 = ALL)
+# - If ALL_REMOTE_IP is empty — non-RU traffic goes via Server B directly
+# - GRE endpoints must be reachable and allowed (protocol 47)
+# ------------------------------------------------------------
+
+[ "$(id -u)" -ne 0 ] && echo "Run as root" && exit 1
+
+# GRE interfaces.
+GRE_RU_IF="gre1"           # GRE tunnel for RU traffic
+GRE_ALL_IF="gre2"          # GRE tunnel for all other traffic
+
+# VPN interface (source of traffic).
+VPN_IF="<name>"            # Example: wg0
+
+# Local endpoint IP (this server).
+LOCAL_IP="x.x.x.x"         # Public or reachable IP
+
+# Remote GRE endpoints.
+RU_REMOTE_IP="x.x.x.x"     # GRE endpoint for RU traffic
+ALL_REMOTE_IP=""           # Optional: if empty, non-RU traffic goes directly
+
+# Routing tables.
+RU_TABLE="ru_table"
+ALL_TABLE="all_table"
+
+# Firewall marks (fwmark).
+RU_MARK="0x1"
+ALL_MARK="0x2"
+
+# Pre-check interface constant variable.
+MAX_TRIES=5
+COUNT=0
+
+# ---------------- HELP ---------------- #
+help() {
+  echo "
+##############################################################
+#                                                            #
+#                GRE Policy Routing Manager                  #
+#                                                            #
+##############################################################
+#                                                            #
+# [-up]  - Start GRE tunnels and apply routing/NAT rules     #
+# [-dw]  - Stop GRE tunnels and remove routing rules         #
+#                                                            #
+# [-st]  - Show GRE interfaces and routing status            #
+#                                                            #
+# [-fr]  - Show firewall rules (filter table)                #
+# [-n]   - Show NAT rules                                    #
+# [-m]   - Show mangle rules                                 #
+#                                                            #
+##############################################################
+"
+}
+
+case "$1" in
+-up)
+
+    # ---------------- Prechecks ---------------- #
+    while ! ip link show "$VPN_IF" &>/dev/null; do
+        COUNT=$((COUNT + 1))
+
+        if [ "$COUNT" -ge "$MAX_TRIES" ]; then
+            echo "[ERROR] VPN interface $VPN_IF not found after $MAX_TRIES attempts"
+            exit 1
+        fi
+
+        echo "[INFO] Waiting for interface $VPN_IF... ($COUNT/$MAX_TRIES)"
+        sleep 2
+    done
+
+    sysctl -w net.ipv4.conf.all.rp_filter=2
+    sysctl -w net.ipv4.conf.$VPN_IF.rp_filter=2
+
+    # --- Ipset --- #
+    PATH_RU_IP_TXT="/tmp/ru.txt"
+    if [ ! -f "$PATH_RU_IP_TXT" ]; then
+        curl -s "https://stat.ripe.net/data/country-resource-list/data.json?resource=RU" \
+        | jq -r '.data.resources.ipv4[]' > "$PATH_RU_IP_TXT"
+    fi
+
+    ipset create ru_ips hash:net -exist
+    ipset flush ru_ips
+
+    while read subnet; do
+        ipset add ru_ips "$subnet" 2>/dev/null || true
+    done < "$PATH_RU_IP_TXT"
+
+    # --- routing tables --- #
+    grep -q "$RU_TABLE" /etc/iproute2/rt_tables || echo "200 $RU_TABLE" >> /etc/iproute2/rt_tables
+
+    # --- GRE RU --- #
+    ip tunnel add $GRE_RU_IF mode gre remote $RU_REMOTE_IP local $LOCAL_IP ttl 255 2>/dev/null || true
+    ip link set $GRE_RU_IF up
+    ip addr add 10.200.200.1/30 dev $GRE_RU_IF 2>/dev/null || true
+    ip route replace default via 10.200.200.2 dev $GRE_RU_IF table $RU_TABLE
+
+    # --- CONNMARK restore --- #
+    iptables -t mangle -C PREROUTING -i $VPN_IF -j CONNMARK --restore-mark 2>/dev/null || \
+    iptables -t mangle -A PREROUTING -i $VPN_IF -j CONNMARK --restore-mark
+
+    # --- MARK RU --- #
+    iptables -t mangle -C PREROUTING -i $VPN_IF -m set --match-set ru_ips dst -j MARK --set-mark $RU_MARK 2>/dev/null || \
+    iptables -t mangle -A PREROUTING -i $VPN_IF -m set --match-set ru_ips dst -j MARK --set-mark $RU_MARK
+
+    iptables -t mangle -C PREROUTING -i $VPN_IF -m set --match-set ru_ips dst -j CONNMARK --save-mark 2>/dev/null || \
+    iptables -t mangle -A PREROUTING -i $VPN_IF -m set --match-set ru_ips dst -j CONNMARK --save-mark
+
+    # --- routing rule RU --- #
+    ip rule add fwmark $RU_MARK table $RU_TABLE 2>/dev/null || true
+
+    # --- FORWARD RU --- #
+    iptables -C FORWARD -i $VPN_IF -o $GRE_RU_IF -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i $VPN_IF -o $GRE_RU_IF -j ACCEPT
+
+    iptables -C FORWARD -i $GRE_RU_IF -o $VPN_IF -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -i $GRE_RU_IF -o $VPN_IF -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+    # --- NAT RU --- #
+    iptables -t nat -C POSTROUTING -o $GRE_RU_IF -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -A POSTROUTING -o $GRE_RU_IF -j MASQUERADE
+
+    # --- GRE ALL (только если ALL_REMOTE_IP задан) --- #
+    if [ -n "$ALL_REMOTE_IP" ]; then
+        grep -q "$ALL_TABLE" /etc/iproute2/rt_tables || echo "201 $ALL_TABLE" >> /etc/iproute2/rt_tables
+
+        ip tunnel add $GRE_ALL_IF mode gre remote $ALL_REMOTE_IP local $LOCAL_IP ttl 255 2>/dev/null || true
+        ip link set $GRE_ALL_IF up
+        ip addr add 10.200.201.1/30 dev $GRE_ALL_IF 2>/dev/null || true
+        ip route replace default via 10.200.201.2 dev $GRE_ALL_IF table $ALL_TABLE
+
+        # --- MARK ALL (не RU трафик) --- #
+        iptables -t mangle -C PREROUTING -i $VPN_IF -m set ! --match-set ru_ips dst -j MARK --set-mark $ALL_MARK 2>/dev/null || \
+        iptables -t mangle -A PREROUTING -i $VPN_IF -m set ! --match-set ru_ips dst -j MARK --set-mark $ALL_MARK
+
+        iptables -t mangle -C PREROUTING -i $VPN_IF -m set ! --match-set ru_ips dst -j CONNMARK --save-mark 2>/dev/null || \
+        iptables -t mangle -A PREROUTING -i $VPN_IF -m set ! --match-set ru_ips dst -j CONNMARK --save-mark
+
+        # --- routing rule ALL --- #
+        ip rule add fwmark $ALL_MARK table $ALL_TABLE 2>/dev/null || true
+
+        # --- FORWARD ALL --- #
+        iptables -C FORWARD -i $VPN_IF -o $GRE_ALL_IF -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -i $VPN_IF -o $GRE_ALL_IF -j ACCEPT
+
+        iptables -C FORWARD -i $GRE_ALL_IF -o $VPN_IF -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -i $GRE_ALL_IF -o $VPN_IF -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+        # --- NAT ALL --- #
+        iptables -t nat -C POSTROUTING -o $GRE_ALL_IF -j MASQUERADE 2>/dev/null || \
+        iptables -t nat -A POSTROUTING -o $GRE_ALL_IF -j MASQUERADE
+
+        echo "GRE ALL tunnel enabled → $ALL_REMOTE_IP"
+    else
+        echo "GRE ALL tunnel disabled — non-RU traffic goes via Server B directly"
+    fi
+    ;;
+
+-dw)
+    ip link del $GRE_RU_IF 2>/dev/null || true
+    ip link del $GRE_ALL_IF 2>/dev/null || true
+
+    iptables -t mangle -D PREROUTING -i $VPN_IF -j CONNMARK --restore-mark 2>/dev/null || true
+
+    ip rule del fwmark $RU_MARK table $RU_TABLE 2>/dev/null || true
+    ip rule del fwmark $ALL_MARK table $ALL_TABLE 2>/dev/null || true
+    ;;
+
+-fr)
+    iptables -L -n -v
+    ;;
+
+-n)
+    iptables -t nat -L -n -v
+    ;;
+
+-st)
+    ip a show $GRE_RU_IF
+    ip a show $GRE_ALL_IF
+
+    ip rule
+
+    ip route show table $RU_TABLE
+    ip route show table $ALL_TABLE
+    ;;
+
+-m)
+    iptables -t mangle -L -n -v
+    ;;
+
+*)
+    help
+    ;;
+esac

@@ -1,0 +1,9 @@
+#!/bin/bash
+
+apt update
+apt upgrade -y
+
+apt -y install tcpdump iptables build-essential gcc
+apt -y install sudo nano mc git wget curl jq psmisc tree htop zip
+apt -y install python3 python3-pip python3-venv
+apt -y install conntrack rsyslog logrotate ipset vnstat make

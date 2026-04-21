@@ -1,0 +1,77 @@
+#!/bin/bash
+
+# ------------------------------------------------------------
+# Uninstaller for BrgEgress GRE routing scripts
+# ------------------------------------------------------------
+# Removes:
+#   - brggreinput  (выходные серверы C/D)
+#   - brggreout    (Server B — policy routing)
+#
+# Usage:
+#   ./remove -bo   — remove brggreout  (Server B)
+#   ./remove -bi   — remove brggreinput (Server C/D)
+# ------------------------------------------------------------
+
+[ "$(id -u)" -ne 0 ] && echo "Run as root" && exit 1
+
+BIN_DIR="/usr/local/bin"
+SYSTEMD_DIR="/etc/systemd/system"
+
+# ---------------- HELP ---------------- #
+help() {
+  echo "
+##############################################################
+#                                                            #
+#              BrgEgress Uninstaller                         #
+#                                                            #
+##############################################################
+#                                                            #
+# [-bo]  - Remove brggreout  (Server B — policy routing)     #
+# [-bi]  - Remove brggreinput (Server C/D — GRE exit node)   #
+#                                                            #
+##############################################################
+"
+}
+
+# ---------------- REMOVE FUNCTION ---------------- #
+remove_script() {
+    local NAME="$1"
+
+    echo "==> Stopping and disabling service: $NAME"
+    systemctl stop "$NAME.service" 2>/dev/null || true
+    systemctl disable "$NAME.service" 2>/dev/null || true
+
+    if [ -f "$SYSTEMD_DIR/$NAME.service" ]; then
+        rm "$SYSTEMD_DIR/$NAME.service"
+        echo "    Removed: $SYSTEMD_DIR/$NAME.service"
+    else
+        echo "    Not found: $SYSTEMD_DIR/$NAME.service"
+    fi
+
+    if [ -f "$BIN_DIR/$NAME" ]; then
+        rm "$BIN_DIR/$NAME"
+        echo "    Removed: $BIN_DIR/$NAME"
+    else
+        echo "    Not found: $BIN_DIR/$NAME"
+    fi
+
+    echo "==> Reloading systemd daemon"
+    systemctl daemon-reload
+
+    echo ""
+    echo "==> $NAME removed successfully!"
+    echo ""
+}
+
+# ---------------- MAIN ---------------- #
+case "$1" in
+    -bo)
+        remove_script "brggreout"
+        ;;
+    -bi)
+        remove_script "brggreinput"
+        ;;
+    *)
+        help
+        ;;
+esac

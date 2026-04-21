@@ -1,0 +1,17 @@
+[Unit]
+Description=BrgNetUser traffic forwarding to remote servers.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+
+ExecStartPre=/bin/sleep 5
+
+ExecStart=/usr/local/bin/brggreinput -up
+ExecStop=/usr/local/bin/brggreinput -dw
+
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

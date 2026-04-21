@@ -1,0 +1,17 @@
+[Unit]
+Description=BrgNetUseService traffic forwarding on the Internet.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+
+ExecStartPre=/bin/sleep 5
+
+ExecStart=/usr/local/bin/brggreout -up
+ExecStop=/usr/local/bin/brggreout -dw
+
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

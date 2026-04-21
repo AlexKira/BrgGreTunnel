@@ -1,0 +1,96 @@
+#!/bin/bash
+
+# ------------------------------------------------------------
+# Installer for BrgEgress GRE routing scripts
+# ------------------------------------------------------------
+# Installs:
+#   - brggreinput  (выходные серверы C/D)
+#   - brggreout    (Server B — policy routing)
+#
+# Structure:
+#   /opt/deploy_brgengress/brggreinput/  [brggreinput, brggreinput.service]
+#   /opt/deploy_brgengress/brggreout/    [brggreout, brggreout.service]
+#
+# Installs to:
+#   /usr/local/bin/         — исполняемые скрипты
+#   /etc/systemd/system/    — unit файлы
+#
+# Usage:
+#   ./install.sh -bo   — install brggreout  (Server B)
+#   ./install.sh -bi   — install brggreinput (Server C/D)
+# ------------------------------------------------------------
+
+[ "$(id -u)" -ne 0 ] && echo "Run as root" && exit 1
+
+DEPLOY_DIR="/opt/deploy_brgengress"
+BIN_DIR="/usr/local/bin"
+SYSTEMD_DIR="/etc/systemd/system"
+
+# ---------------- HELP ---------------- #
+help() {
+  echo "
+##############################################################
+#                                                            #
+#              BrgEgress Installer                           #
+#                                                            #
+##############################################################
+#                                                            #
+# [-bo]  - Install brggreout  (Server B — policy routing)    #
+# [-bi]  - Install brggreinput (Server C/D — GRE exit node)  #
+#                                                            #
+##############################################################
+"
+}
+
+# ---------------- INSTALL FUNCTION ---------------- #
+install_script() {
+    local NAME="$1"
+    local DIR="$DEPLOY_DIR/$NAME"
+
+    echo "==> Checking deploy directory: $DIR"
+
+    for f in "$DIR/$NAME" "$DIR/$NAME.service"; do
+        if [ ! -f "$f" ]; then
+            echo "ERROR: File not found: $f"
+            exit 1
+        fi
+    done
+
+    echo "==> All files found"
+
+    echo "==> Installing script to $BIN_DIR"
+    cp "$DIR/$NAME" "$BIN_DIR/$NAME"
+    chmod +x "$BIN_DIR/$NAME"
+    echo "    $NAME → $BIN_DIR/$NAME"
+
+    echo "==> Installing systemd unit to $SYSTEMD_DIR"
+    cp "$DIR/$NAME.service" "$SYSTEMD_DIR/$NAME.service"
+    echo "    $NAME.service → $SYSTEMD_DIR/$NAME.service"
+
+    echo "==> Reloading systemd daemon"
+    systemctl daemon-reload
+
+    echo "==> Enabling and restarting service"
+    systemctl enable "$NAME.service"
+    systemctl restart "$NAME.service"
+
+    echo ""
+    echo "==> Installation complete!"
+    echo ""
+    echo "    Status: systemctl status $NAME"
+    echo ""
+    systemctl status "$NAME.service"
+}
+
+# ---------------- MAIN ---------------- #
+case "$1" in
+    -bo)
+        install_script "brggreout"
+        ;;
+    -bi)
+        install_script "brggreinput"
+        ;;
+    *)
+        help
+        ;;
+esac
